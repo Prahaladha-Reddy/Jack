@@ -1,0 +1,57 @@
+# Jack's overlay on the DeepSeek Harness SDK profile.
+# Persona + output format, model routes, Jack's tools, and the live token stream.
+- id: system-prompt
+  config:
+    personaPrefix: !!js process.getBuiltinModule('node:fs').readFileSync('/home/user/jack/JACK.md', 'utf8')
+
+- id: llm-pi-ai
+  config:
+    providers:
+      # Sarvam 105B through the box server's local relay (it switches hidden reasoning off and holds the key)
+      sarvam:
+        api: openai-completions
+        baseURL: http://127.0.0.1:8787/internal/llm
+        apiKeyEnv: JACK_RELAY_KEY
+        models:
+          - id: sarvam-105b
+            name: Sarvam 105B
+            contextWindow: 131072
+            maxTokens: 6000
+            reasoningEfforts:
+              off: low
+              high: high
+      openrouter:
+        apiKeyEnv: OPENROUTER_API_KEY
+        models:
+          - id: nvidia/nemotron-3-ultra-550b-a55b:free
+            name: Nemotron 3 Ultra
+            contextWindow: 262144
+            reasoningEfforts:
+              off: none
+              high: high
+          - id: nvidia/nemotron-3.5-super-vl:free
+            name: Nemotron 3.5 Super
+            contextWindow: 131072
+          - id: google/gemma-4-31b-it:free
+            name: Gemma 4 31B
+            contextWindow: 131072
+
+- insert:
+    - id: jack-stream
+      name: '/home/user/jack/plugins/jack-stream.ts'
+    - id: jack-tools
+      name: '/home/user/jack/plugins/jack-tools.ts'
+
+# Jack owns scheduling through start_task (live card + owner mapping); hide the raw harness tool and unrelated packs.
+- id: tool-schedule
+  disabled: true
+- id: tool-office
+  disabled: true
+- id: office-kit
+  disabled: true
+- id: skill-office
+  disabled: true
+- id: plugin-recommendations
+  disabled: true
+- id: creation-recommendations
+  disabled: true

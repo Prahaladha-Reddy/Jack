@@ -1,0 +1,31 @@
+// Measures: create from snapshot -> server healthy; provision keys + reload; pause; resume -> healthy, state intact.
+import { Sandbox } from "e2b";
+import fs from "node:fs";
+const env = Object.fromEntries(fs.readFileSync(new URL("../.env", import.meta.url), "utf8").split("\n").filter(l => l.includes("=")).map(l => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)]));
+const learn = Object.fromEntries(fs.readFileSync("/Users/prahaladreddy/Developer/learn_voice/.env", "utf8").split("\n").filter(l => /^[A-Za-z_]+=/.test(l)).map(l => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1).replace(/^["']|["']$/g, "").trim()]));
+process.env.E2B_API_KEY = env.E2B_API_KEY;
+const health = async (url, ms = 20000) => { const end = Date.now() + ms; while (Date.now() < end) { try { const r = await fetch(url + "/health", { signal: AbortSignal.timeout(3000) }); if (r.ok) return await r.json(); } catch {} await new Promise(r => setTimeout(r, 200)); } return null; };
+let t = Date.now();
+const sbx = await Sandbox.create("jack-box", { metadata: { app: "jack", user: "shared" }, timeoutMs: 3600_000, lifecycle: { onTimeout: "pause", autoResume: true } });
+const created = Date.now() - t;
+const url = `https://8787-${sbx.sandboxId}.e2b.app`;
+const h1 = await health(url);
+console.log(`CREATE ${created} ms, healthy at ${Date.now() - t} ms`, JSON.stringify(h1));
+t = Date.now();
+await sbx.files.write("/home/user/jack/env.json", JSON.stringify({ OPENROUTER_API_KEY: learn.OPENROUTER, COMPOSIO_API_KEY: env.COMPOSIO_API_KEY, VLLM_SR_API_KEY: env.VLLM_SR_API_KEY, SARVAM_API_KEY: env.SARVAM_API_KEY }));
+const rl = await sbx.commands.run("chmod 600 /home/user/jack/env.json && curl -s -X POST localhost:8787/internal/reload -H 'content-type: application/json' -d '{}'", { timeoutMs: 60000 });
+console.log(`PROVISION+RELOAD ${Date.now() - t} ms`, rl.stdout.slice(0, 200));
+// put something in memory, then pause/resume and check it survived
+await fetch(url + "/ask", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ user: "boottest", question: "hey jack", profile: { name: "Boot", city: "Hyderabad" } }) }).then(r => r.text()).then(x => console.log("ASK ok bytes", x.length));
+t = Date.now();
+await sbx.pause();
+console.log(`PAUSE ${Date.now() - t} ms`);
+t = Date.now();
+const again = await Sandbox.connect(sbx.sandboxId, { timeoutMs: 3600_000 });
+const resumed = Date.now() - t;
+const h2 = await health(url);
+console.log(`RESUME ${resumed} ms, healthy at ${Date.now() - t} ms`, JSON.stringify(h2));
+fs.writeFileSync(new URL("./sandbox_id.txt", import.meta.url), sbx.sandboxId);
+fs.writeFileSync(new URL("./host.txt", import.meta.url), url);
+console.log("BOX", sbx.sandboxId, url);
+process.exit(0);

@@ -1,0 +1,42 @@
+<!doctype html><meta charset="utf-8"><title>voice bench</title>
+<link rel="stylesheet" href="/assets/app.css">
+<body>
+<div class="aura" id="aura"><div class="orb a"></div><div class="orb b"></div><div class="orb c"></div><div class="orb d"></div></div>
+<div class="grain"></div>
+<div style="position:relative;z-index:2;padding:20px;display:grid;grid-template-columns:1fr 1fr;gap:10px">
+  <div class="tile-b glass" style="height:150px"></div><div class="tile-b glass" style="height:150px"></div>
+  <div class="tile-b glass" style="height:150px"></div><div class="tile-b glass" style="height:150px"></div>
+</div>
+<script>
+const LINES = [
+  "कल बारिश के आसार कम हैं, बस सोलह प्रतिशत चांस है।",
+  "धूप निकलेगी, बादल थोड़े बहुत रहेंगे, तो छाता ले जाने की ज़रूरत नहीं।",
+  "गचीबोवली में बढ़िया डरमैटोलॉजिस्ट हैं।",
+  "ओलिवा क्लिनिक सबसे अच्छा है, और डॉक्टर अज़रा फातिमा को लोग बहुत पसंद करते हैं।",
+];
+function frames(stop) { // main-thread frame intervals
+  const iv = []; let last = performance.now(), on = true;
+  const t = (now) => { iv.push(now - last); last = now; if (on) requestAnimationFrame(t); };
+  requestAnimationFrame(t);
+  return () => { on = false; const long = iv.filter((x) => x > 34).length; const sorted = [...iv].sort((a,b)=>a-b);
+    return { frames: iv.length, long, p95: Math.round(sorted[Math.floor(sorted.length*0.95)]||0), worst: Math.round(sorted[sorted.length-1]||0) }; };
+}
+function run(threads) {
+  return new Promise((done) => {
+    const w = new Worker("/hima/worker.js?t=" + threads);
+    let i = -1, t0 = 0, out = [], warmed = 0, stopF = null;
+    const next = () => { i++; if (i >= LINES.length) { const f = stopF(); w.terminate(); return done({ threads, out, f }); }
+      t0 = performance.now(); w.postMessage({ type: "speak", text: LINES[i], voice: "Siddharth", seed: 7 }); };
+    w.onmessage = (e) => { const m = e.data;
+      if (m.type === "ready") { if (++warmed === 2) { // one warm-up sentence, then measure
+          w.postMessage({ type: "speak", text: "नमस्ते।", voice: "Siddharth", seed: 1 }); } }
+      else if (m.type === "audio") { if (i < 0 && !stopF) { stopF = frames(); next(); return; }
+          out.push({ ms: Math.round(performance.now() - t0), sec: +(m.samples.length / 24000).toFixed(2) }); next(); }
+      else if (m.type === "error") { out.push({ err: m.text }); next(); } };
+    w.postMessage({ type: "warm", file: "hi.bin" }); w.postMessage({ type: "warm", file: "hi-voices.bin" });
+  });
+}
+window.bench = async (list, blur) => { document.getElementById("aura").style.cssText = blur ? "" : "--noblur:1";
+  if (!blur) document.querySelectorAll(".orb").forEach((o) => o.style.filter = "none");
+  const r = []; for (const t of list) r.push(await run(t)); return r; };
+</script>

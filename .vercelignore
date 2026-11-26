@@ -1,0 +1,6 @@
+.env
+.env.*
+box/
+eval/
+node_modules/
+*.log

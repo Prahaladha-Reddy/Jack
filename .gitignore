@@ -1,0 +1,16 @@
+.env
+.env.*
+node_modules
+dist
+.vercel
+eval/shots/
+*.log
+box/schemas.json
+eval/bench/profile/
+# private: test results hold real inbox summaries; logs; live box addresses
+eval/*.json
+eval/*.log
+eval/shots/
+box/*.log
+box/host*.txt
+box/sandbox_id.txt
