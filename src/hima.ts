@@ -5,7 +5,7 @@ type Listener = (s: VoiceState) => void;
 export type VoiceState = { phase: "idle" | "downloading" | "ready" | "error"; done: number; total: number; note: string };
 
 let worker: Worker | null = null;
-const VOICE_V = "5";
+const VOICE_V = "6";
 let state: VoiceState = { phase: "idle", done: 0, total: 0, note: "" };
 const listeners = new Set<Listener>();
 // replies carry the request id, so a slow sentence that was given up on can never be played in place of the next one
@@ -145,6 +145,13 @@ const playing = new Set<AudioBufferSourceNode>();
 const PREROLL = 0.18;
 const EDGE = 96; // 4 ms fade at each sentence's edges, so a clip never starts or stops on a click
 export const voiceStats = { clips: 0, gaps: 0 };
+// engine speed on this device, for the per-answer report: first streamed audio (ms) and real-time factor of whole sentences
+export const engineStats: { first: number[]; rtf: number[] } = { first: [], rtf: [] };
+export type SpeechEntry = { turn: string; text: string; kind: "ack" | "answer" | "line"; path: string; queued: number; synthStart?: number; firstAudio?: number; synthEnd?: number; playAt?: number; dur: number; pieces: number; cut?: boolean; stopped?: boolean; error?: string };
+export const speechLog: SpeechEntry[] = [];
+let turnId = "";
+export function setTurn(id: string) { turnId = id; }
+const live = new Set<SpeechEntry>();
 (globalThis as any).__voice = voiceStats;
 let nextAt = 0;
 let generation = 0; // bumps on stop(), so late synth results are dropped
@@ -154,9 +161,14 @@ export const speaking = { value: false };
 // (Web Speech; on Android this is Google's offline English (India) voice). Nothing leaves the device either way.
 const isHindiScript = (t: string) => /[\u0900-\u0D7F]/.test(t);
 let nativeVoice: SpeechSynthesisVoice | null = null;
+let wantMale = true;
+const FEMALE = /female|woman|veena|lekha|heera|kajal|neerja|sangeeta|aditi|raveena|priya|samantha|karen|moira|tessa|zira|susan|serena|fiona|allison|ava|victoria/i;
+const MALE = /\bmale\b|rishi|prabhat|ravi|hemant|daniel|alex|fred|tom|oliver|thomas|arthur|aaron|david|mark|george/i;
+export function setNativeGender(male: boolean) { wantMale = male; pickNativeVoice(); }
 function pickNativeVoice() {
-  const vs = typeof speechSynthesis !== "undefined" ? speechSynthesis.getVoices() : [];
-  nativeVoice = vs.find((v) => v.lang === "en-IN" && /male|ravi|prabhat|india/i.test(v.name)) || vs.find((v) => v.lang === "en-IN") || vs.find((v) => /^en-(GB|US)/.test(v.lang) && v.localService) || vs.find((v) => v.lang.startsWith("en")) || null;
+  const vs = typeof speechSynthesis !== "undefined" ? speechSynthesis.getVoices().filter((v) => v.lang.startsWith("en")) : [];
+  const g = (v: SpeechSynthesisVoice) => (wantMale ? MALE.test(v.name) && !FEMALE.test(v.name) : FEMALE.test(v.name));
+  nativeVoice = vs.find((v) => v.lang === "en-IN" && g(v)) || vs.find((v) => g(v) && v.localService) || vs.find((v) => g(v)) || vs.find((v) => v.lang === "en-IN") || vs[0] || null;
 }
 if (typeof speechSynthesis !== "undefined") { pickNativeVoice(); speechSynthesis.onvoiceschanged = pickNativeVoice; }
 function speakNative(text: string, gen: number): Promise<void> {
@@ -179,6 +191,7 @@ function speakNative(text: string, gen: number): Promise<void> {
 }
 
 export function stopSpeaking() {
+  for (const e of live) { e.stopped = true; } live.clear();
   generation++;
   try { if (typeof speechSynthesis !== "undefined") speechSynthesis.cancel(); } catch { /* none */ }
   for (const s of playing) { try { s.stop(); } catch { /* already stopped */ } }
@@ -213,7 +226,16 @@ function play(samples: Float32Array, gen: number) {
 
 // One sentence's player: chunks go back to back on the audio clock. The first chunk gets 180 ms of headroom (or a
 // short breath after the previous sentence); a chunk that arrives late is rescheduled with headroom, never clipped.
-function clipPlayer(gen: number, label: string) {
+// "on it" and "working on it" lines are fillers: when the real answer is ready they fade out instead of making it wait
+const fillers = new Set<{ src: AudioBufferSourceNode; gain: GainNode }>();
+function cutFillers() {
+  if (!ctx || !fillers.size) return;
+  const now = ctx.currentTime;
+  for (const f of fillers) { try { const e = (f as any).entry as SpeechEntry | undefined; if (e) e.cut = true; f.gain.gain.setTargetAtTime(0, now, 0.03); f.src.stop(now + 0.12); } catch { /* done */ } }
+  fillers.clear();
+  nextAt = now + 0.12;
+}
+function clipPlayer(gen: number, label: string, filler = false, entry?: SpeechEntry) {
   let first = true;
   return (samples: Float32Array) => {
     unlockAudio();
@@ -230,31 +252,47 @@ function clipPlayer(gen: number, label: string) {
     else at = nextAt;
     nextAt = at + b.duration;
     if (first) markVoice("sound", label, performance.now() + (at - now) * 1000);
+    if (entry) { if (first) entry.playAt = Math.round(performance.now() + (at - now) * 1000); entry.dur = Math.round((entry.dur || 0) + b.duration * 1000); entry.pieces++; }
     first = false;
     const src = ctx.createBufferSource();
     src.buffer = b;
-    src.connect(analyser);
+    const gain = ctx.createGain();
+    src.connect(gain); gain.connect(analyser);
+    const rec = { src, gain };
+    if (filler) fillers.add(rec);
+    (rec as any).entry = entry;
     playing.add(src);
     speaking.value = true;
     voiceStats.clips++;
-    src.onended = () => { playing.delete(src); if (!playing.size) speaking.value = false; };
+    src.onended = () => { playing.delete(src); fillers.delete(rec); if (!playing.size) speaking.value = false; };
     src.start(at);
   };
 }
 // fixed phrases (the instant "on it" lines) are made once and then play with no wait
 const phraseCache = new Map<string, Float32Array>();
-async function speakHindi(t: string, voice: string, gen: number) {
-  if (gen !== generation) return;
+async function speakHindi(t: string, voice: string, gen: number, stream = false, filler = false, entry?: SpeechEntry) {
+  if (gen !== generation) { if (entry) entry.stopped = true; return; }
   const key = voice + "|" + t;
-  const put = clipPlayer(gen, t);
+  const put0 = clipPlayer(gen, t, filler, entry);
+  // the answer's first sound cuts any filler still playing, so it never waits behind "working on it"
+  let cut = false;
+  const put = (a: Float32Array) => { if (!filler && !cut) { cut = true; cutFillers(); } put0(a); };
   const hit = phraseCache.get(key);
-  if (hit) { put(hit); return; }
+  if (entry) entry.synthStart = Math.round(performance.now());
+  if (hit) { if (entry) { entry.path = "cache"; entry.firstAudio = entry.synthEnd = entry.synthStart; } put(hit); return; }
   const parts: Float32Array[] = [];
-  try {
-    await synthStream(t, voice, (a) => { parts.push(a); put(a); });
-  } catch {
-    if (parts.length) return; // it was already speaking; don't repeat the sentence
-    try { const a = await synth(t, voice); parts.push(a); put(a); } catch { return; } // engine without streaming
+  // Only the first sentence of an answer streams (fast start). Every other sentence uses the whole-sentence path, which
+  // checks each generation for derails (run-ons, long silences) and regenerates bad ones: streamed audio can't be taken back.
+  if (stream) {
+    const t0 = performance.now();
+    if (entry) entry.path = "stream";
+    try { await synthStream(t, voice, (a) => { if (!parts.length) { engineStats.first.push(Math.round(performance.now() - t0)); if (entry) entry.firstAudio = Math.round(performance.now()); } parts.push(a); put(a); }); } catch (e: any) { if (entry) entry.error = String(e?.message || e).slice(0, 80); if (parts.length) return; }
+    if (entry) entry.synthEnd = Math.round(performance.now());
+  }
+  if (!parts.length) {
+    const t0 = performance.now();
+    if (entry) entry.path = entry.path === "stream" ? "stream-failed→whole" : "whole";
+    try { const a = await synth(t, voice); engineStats.rtf.push(+((a.length / 24000) / ((performance.now() - t0) / 1000)).toFixed(2)); if (entry) entry.firstAudio = entry.synthEnd = Math.round(performance.now()); parts.push(a); put(a); } catch (e: any) { if (entry) entry.error = String(e?.message || e).slice(0, 80); return; }
   }
   if (t.length <= 60 && parts.length) { const n = parts.reduce((x, p) => x + p.length, 0), all = new Float32Array(n); let o = 0; for (const p of parts) { all.set(p, o); o += p.length; } phraseCache.set(key, all); }
 }
@@ -276,7 +314,6 @@ export async function say(text: string, voice: string) {
   if (!text.trim()) return;
   stopSpeaking();
   const gen = generation;
-  if (!isHindiScript(text)) return speakNative(text, gen);
   if (state.phase === "error") return;
   await speakHindi(text, voice, gen);
 }
@@ -287,19 +324,30 @@ export function speakStream(voice: string) {
   stopSpeaking();
   const gen = generation;
   let buf = "", sent = 0, chain: Promise<void> = Promise.resolve();
-  const enqueue = (text: string) => {
+  // One voice per answer: the model labels its spoken line hi or en; until that label arrives, the first words decide.
+  // Never per sentence: a Hindi answer naming "Biryaniwalla & Co." must not jump to a different voice for that sentence.
+  let lang: "hi" | "en" | null = null;
+  let streamedFirst = false, fillerCount = 0;
+  const enqueue = (text: string, own?: "hi" | "en") => {
     const t = text.trim();
     if (!t) return;
-    if (!isHindiScript(t)) { chain = chain.then(() => { speakNative(t, gen); }); return; } // English: phone voice, queued in order
-    if (state.phase !== "ready") return; // Hindi voice not downloaded yet: stay quiet rather than lag
-    chain = chain.then(() => speakHindi(t, voice, gen));
+    void own; // the language no longer picks a different engine: Hima speaks English lines too, in the chosen voice
+    // Every answer sentence streams. Measured on his phone: the whole-sentence path runs slower than real time (about 6 s
+    // for 5 s of audio), leaving 2-3.5 s pauses mid-answer; streaming keeps up. The engine's own silence guard stops derailed takes.
+    const first = !own; if (first) streamedFirst = true;
+    const entry: SpeechEntry = { turn: turnId, text: t.slice(0, 300), kind: own ? (fillerCount++ ? "line" : "ack") : "answer", path: "", queued: Math.round(performance.now()), dur: 0, pieces: 0 };
+    speechLog.push(entry); live.add(entry);
+    if (state.phase !== "ready") { entry.path = "voice-not-ready"; live.delete(entry); return; }
+    chain = chain.then(() => speakHindi(t, voice, gen, first, !!own, entry)).finally(() => live.delete(entry));
   };
   const cut = (final: boolean) => {
     for (;;) {
       // sentence ends: Hindi danda, . ! ? followed by space; first chunk may also break at a comma
-      const re = sent === 0 ? /[।.!?](\s|$)|[,،]\s(?=\S)/g : /[।.!?](\s|$)/g;
+      // whole sentences only: cutting the first one at a comma broke its intonation, and streaming already starts sound
+      // after ~160 ms of audio, so the early cut no longer buys speed
+      const re = /[।.!?](\s|$)/g;
       let m: RegExpExecArray | null, at = -1;
-      while ((m = re.exec(buf))) { if (m.index + 1 >= (sent === 0 ? 14 : 8)) { at = m.index + 1; break; } }
+      while ((m = re.exec(buf))) { if (m.index + 1 >= 8) { at = m.index + 1; break; } }
       if (at < 0) break;
       enqueue(buf.slice(0, at));
       buf = buf.slice(at);
@@ -308,8 +356,9 @@ export function speakStream(voice: string) {
     if (final && buf.trim()) { enqueue(buf); buf = ""; }
   };
   return {
-    line(text: string) { if (gen === generation) enqueue(text); }, // a whole sentence, queued in order (the instant acknowledgement)
-    push(delta: string) { if (gen === generation) { buf += delta; cut(false); } },
+    line(text: string) { if (gen === generation) enqueue(text, isHindiScript(text) ? "hi" : "en"); }, // an instant line in its own language
+    setLang(l: string) { if (gen === generation && !lang) lang = l === "en" ? "en" : "hi"; },
+    push(delta: string) { if (gen === generation) { if (!lang && delta.trim()) lang = isHindiScript(delta) ? "hi" : /[a-z]{3}/i.test(delta) ? "en" : null; buf += delta; cut(false); } },
     end() { if (gen === generation) cut(true); },
   };
 }

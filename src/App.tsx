@@ -3,7 +3,7 @@ import { AnimatePresence, motion, useDragControls } from "motion/react";
 import { BlockView, Arrow, type Block } from "./blocks";
 import { Emoji, tint } from "./emoji";
 import { ask, get, live, onBox, post, setUser, box } from "./api";
-import { onVoice, say, speakStream, speaking, stopSpeaking, unlockAudio, warmVoice, markVoice, resetMarks, voiceMarks, prewarmPhrases, synthStream, voiceState, type VoiceState } from "./hima";
+import { setNativeGender, onVoice, say, speakStream, speaking, stopSpeaking, unlockAudio, warmVoice, markVoice, resetMarks, voiceMarks, prewarmPhrases, synthStream, voiceState, engineStats, speechLog, setTurn, type VoiceState } from "./hima";
 
 // the box's instant spoken lines (same strings as ACK/WORKING in box/remote/server.mjs): made ahead so they play at once
 const HI_PHRASES = ["एक सेकंड, अभी ताज़ा जानकारी निकालता हूँ।", "बढ़िया सवाल, रुको, देखता हूँ।", "ठीक है, ढूँढ रहा हूँ।", "ठीक है, अभी तैयार करता हूँ।", "हो जाएगा, एक सेकंड।", "रुको, तुम्हारा इनबॉक्स खोलता हूँ।", "एक मिनट, तुम्हारा दिन देखता हूँ।", "कुछ अच्छे नतीजे मिले हैं, अभी छाँट रहा हूँ।", "मिल गया, बस सबसे काम की चीज़ें चुन रहा हूँ।"];
@@ -16,7 +16,7 @@ function timingOf(q: string): Timing {
   return { at: Date.now(), q, ackText: ms(ack), ackSound: ms(ack ? sounds.find((x) => x.at >= ack.at) : undefined), sayText: ms(sayT), saySound: ms(sayT ? sounds.find((x) => x.at >= sayT.at && x.text !== ack?.text) : undefined), page: ms(m.find((x) => x.kind === "page")), done: ms(m.find((x) => x.kind === "done")) };
 }
 import { record, transcribe, type Recording } from "./mic";
-import { History, Recent, type Held } from "./history";
+import { History, RecentRows, lastPhoto, type Held } from "./history";
 
 // chats saved on this phone: newest 60; anything cut off mid-answer is closed on load
 const last = (c: Chat) => c.pages[c.pages.length - 1]?.at || c.at;
@@ -68,12 +68,17 @@ const greeting = () => { const h = new Date().getHours(); return h < 5 ? "Up lat
 const clock = (t: number) => new Date(t).toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit" });
 
 const I = {
+  arrow: <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M5 12h14M13 6l6 6-6 6" /></svg>,
+  lock: <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><rect x="5" y="11" width="14" height="9" rx="2" /><path d="M8 11V8a4 4 0 0 1 8 0v3" /></svg>,
+  shield: <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M12 3l8 3v6c0 4.4-3.4 8.3-8 9-4.6-.7-8-4.6-8-9V6l8-3z" /></svg>,
+  x: <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"><path d="M6 6l12 12M18 6L6 18" /></svg>,
+  dots: <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"><circle cx="12" cy="5.5" r="1.1" /><circle cx="12" cy="12" r="1.1" /><circle cx="12" cy="18.5" r="1.1" /></svg>,
   history: <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M3.5 12a8.5 8.5 0 1 0 2.6-6.1" /><path d="M3.5 4.5v3.8h3.8" /><path d="M12 7.5V12l3 2" /></svg>,
   menu: <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"><path d="M4 8h16M4 16h10" /></svg>,
   back: <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M15 5l-7 7 7 7" /></svg>,
   mic: <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"><rect x="9" y="3" width="6" height="12" rx="3" /><path d="M5 11a7 7 0 0 0 14 0M12 18v3" /></svg>,
   kb: <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round"><rect x="3" y="6" width="18" height="12" rx="3.5" /><path d="M7 10h.01M11 10h.01M15 10h.01M8 14h8" /></svg>,
-  home: <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"><path d="M12 5v14M5 12h14" /></svg>,
+  home: <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M4 11l8-6 8 6v8a1 1 0 0 1-1 1h-4v-6h-6v6H5a1 1 0 0 1-1-1z" /></svg>,
   send: <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M12 19V5M6 11l6-6 6 6" /></svg>,
   check: <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"><path d="M5 12.5l4.5 4.5L19 7" /></svg>,
   google: <svg viewBox="0 0 24 24"><path fill="#4285F4" d="M22.6 12.2c0-.8-.1-1.4-.2-2H12v3.9h6c-.1 1-.8 2.5-2.3 3.5v2.9h3.7c2.1-2 3.2-4.9 3.2-8.3z" /><path fill="#34A853" d="M12 23c3 0 5.6-1 7.4-2.7l-3.7-2.9c-1 .7-2.3 1.1-3.7 1.1-2.9 0-5.3-1.9-6.2-4.5H2v2.9C3.8 20.6 7.6 23 12 23z" /><path fill="#FBBC05" d="M5.8 14c-.2-.7-.4-1.4-.4-2.1s.1-1.5.4-2.1V6.9H2C1.3 8.4.9 10.1.9 11.9s.4 3.5 1.1 5l3.8-2.9z" /><path fill="#EA4335" d="M12 5.3c1.6 0 3.1.6 4.2 1.7l3.2-3.2C17.6 2 15 1 12 1 7.6 1 3.8 3.4 2 6.9l3.8 2.9C6.7 7.2 9.1 5.3 12 5.3z" /></svg>,
@@ -90,17 +95,22 @@ function Ring({ p }: { p: number }) {
 }
 
 /* ============================== live cards ============================== */
+// The safety check runs when you tap send (decision model). Before that the card says it will run; after, what it found.
+function Gate({ status, result }: { status: string; result?: string }) {
+  if (status === "failed") return <div className="gate bad">{I.x}<span>{result || "That didn't go through"}</span></div>;
+  if (status === "done") return <div className="gate ok">{I.check}<span>Checked for OTPs, cards and IDs, then sent</span></div>;
+  return <div className="gate">{I.shield}<span>I check for OTPs, cards and IDs before it goes</span></div>;
+}
+
 function EmailCard({ b, s, onApprove, onDismiss }: { b: Block; s: any; onApprove: () => void; onDismiss: () => void }) {
   const status = s?.status || b.status;
+  const who = String(b.to || "").split("@")[0].replace(/[._-]+/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
   return (
-    <div className="card act">
-      <div className="hd"><span className="mono">{status === "done" ? "Email" : "Draft · Email"}</span>{status === "done" && <span className="mono" style={{ color: "var(--good)" }}>Sent</span>}</div>
-      <div className="letter">
-        <div className="f"><span className="k">To</span><span>{b.to}</span></div>
-        <div className="subj">{b.subject}</div>
-        <div className="bodytext">{b.body}</div>
-      </div>
-      <ActionButtons status={status} result={s?.result} label="Send it" doneLabel={s?.result || "Sent"} onApprove={onApprove} onDismiss={onDismiss} />
+    <div className="act">
+      <div className="ur"><span className="th l">{(who || "?").split(" ").map((w) => w[0]).join("").slice(0, 2)}</span><span><b className="t">{who || b.to}</b><small>{String(b.to || "").split("@")[1] || ""}</small></span><span className={"st" + (status === "done" ? " ok" : "")}>{status === "done" ? I.check : I.lock}</span></div>
+      <div className="card letter"><div className="subj">{b.subject}</div><div className="bodytext">{b.body}</div></div>
+      <Gate status={status} result={s?.result} />
+      <ActionButtons status={status} result={s?.result} label="Send it" hint="from your Gmail" doneLabel={s?.result || "Sent"} onApprove={onApprove} onDismiss={onDismiss} />
     </div>
   );
 }
@@ -110,14 +120,9 @@ function EventCard({ b, s, onApprove, onDismiss }: { b: Block; s: any; onApprove
   const ok = !isNaN(d.getTime());
   const status = s?.status || b.status;
   return (
-    <div className="card act">
-      <div className="hd"><span className="mono">Draft · Calendar</span><span className="mono">{b.minutes || 60} min</span></div>
-      <div className="evt">
-        <span className="when">{ok ? d.toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit", timeZone: "Asia/Kolkata" }).replace(" ", "") : "—"}</span>
-        <span className="day">{ok ? d.toLocaleDateString("en-IN", { weekday: "long", day: "numeric", month: "short", timeZone: "Asia/Kolkata" }) : ""}</span>
-      </div>
-      <div className="evt what" style={{ display: "block" }}>{b.title}{b.location ? <span className="small" style={{ display: "block", fontWeight: 400 }}>{b.location}</span> : null}</div>
-      <ActionButtons status={status} result={s?.result} label="Add to calendar" doneLabel={s?.result || "Added"} onApprove={onApprove} onDismiss={onDismiss} />
+    <div className="act">
+      <div className="ur"><span className="d"><span>{ok ? d.toLocaleDateString("en-IN", { month: "short", timeZone: "Asia/Kolkata" }) : ""}</span><b>{ok ? d.toLocaleDateString("en-IN", { day: "numeric", timeZone: "Asia/Kolkata" }) : "?"}</b></span><span><b className="t">{b.title}</b><small>{ok ? d.toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit", timeZone: "Asia/Kolkata" }) : ""} · {b.minutes || 60} min{b.location ? ` · ${b.location}` : ""}</small></span><span className={"st" + (status === "done" ? " ok" : "")}>{status === "done" ? I.check : I.lock}</span></div>
+      <ActionButtons status={status} result={s?.result} label="Add to calendar" hint="Google Calendar" doneLabel={s?.result || "Added"} onApprove={onApprove} onDismiss={onDismiss} />
     </div>
   );
 }
@@ -125,40 +130,35 @@ function EventCard({ b, s, onApprove, onDismiss }: { b: Block; s: any; onApprove
 function AppCard({ b, s, onApprove, onDismiss }: { b: Block; s: any; onApprove: () => void; onDismiss: () => void }) {
   const status = s?.status || b.status;
   return (
-    <div className="card act">
-      <div className="hd"><span className="mono">Needs your OK · {b.app}</span></div>
-      <div className="letter"><div className="subj">{b.label}</div><div className="bodytext" style={{ fontFamily: "var(--mono)", fontSize: 12 }}>{JSON.stringify(b.args, null, 1).slice(0, 400)}</div></div>
-      <ActionButtons status={status} result={s?.result} label="Approve" doneLabel={s?.result || "Done"} onApprove={onApprove} onDismiss={onDismiss} />
+    <div className="act">
+      <div className="card letter"><span className="mono">Needs your OK · {b.app}</span><div className="subj" style={{ marginTop: 8 }}>{b.label}</div><div className="bodytext" style={{ fontFamily: "var(--mono)", fontSize: 11.5 }}>{JSON.stringify(b.args, null, 1).slice(0, 400)}</div></div>
+      <Gate status={status} result={s?.result} />
+      <ActionButtons status={status} result={s?.result} label="Approve" hint={b.app} doneLabel={s?.result || "Done"} onApprove={onApprove} onDismiss={onDismiss} />
     </div>
   );
 }
 
-function ActionButtons({ status, result, label, doneLabel, onApprove, onDismiss }: { status: string; result?: string; label: string; doneLabel: string; onApprove: () => void; onDismiss: () => void }) {
-  if (status === "done") return <div className="btns"><span className="btn done">{I.check}{doneLabel}</span></div>;
-  if (status === "failed") return <div className="btns"><span className="btn fail">{result || "That didn't go through"}</span><button className="btn ghost" onClick={onApprove}>Retry</button></div>;
-  if (status === "dismissed") return <div className="btns"><span className="btn ghost" style={{ flex: 1 }}>Skipped</span></div>;
+function ActionButtons({ status, result, label, hint, doneLabel, onApprove, onDismiss }: { status: string; result?: string; label: string; hint?: string; doneLabel: string; onApprove: () => void; onDismiss: () => void }) {
+  if (status === "done") return <div className="payb done"><span>{doneLabel}</span>{I.check}</div>;
+  if (status === "dismissed") return <div className="notnow">Skipped</div>;
   return (
-    <div className="btns">
-      <button className="btn dark" disabled={status === "running"} onClick={onApprove}>{status === "running" ? <span className="thinkdot" /> : null}{status === "running" ? "Working" : label}</button>
-      {status !== "running" && <button className="btn ghost" onClick={onDismiss}>Not now</button>}
-    </div>
+    <>
+      <button className="payb" disabled={status === "running"} onClick={onApprove}><span>{status === "running" ? "Working…" : status === "failed" ? "Try again" : label}</span><small>{hint}</small></button>
+      {status !== "running" && <button className="notnow" onClick={onDismiss}>Not now</button>}
+    </>
   );
 }
 
 function ConnectCard({ b, s, onConnect }: { b: Block; s: any; onConnect: (app: string) => void }) {
   return (
-    <div className="card connect">
+    <div className="ul" style={{ margin: "12px 0" }}>
       {(b.apps || []).map((a: any) => {
         const st = s?.[a.app];
         return (
-          <div className="approw" key={a.app}>
-            <Emoji e={a.emoji} size={40} />
-            <div style={{ flex: 1 }}>
-              <b>{st === "active" ? `${a.name} connected` : `Connect ${a.name}`}</b>
-              <span>{st === "active" ? "All set. Ask me again." : st === "pending" ? "Finish in the new tab, I'll notice." : b.why || "One tap, then I can help with it."}</span>
-            </div>
-            {st === "active" ? <span className="btn done" style={{ flex: "none", height: 40, width: 40, padding: 0 }}>{I.check}</span>
-              : <button className="btn dark" style={{ flex: "none", height: 42, padding: "0 18px" }} onClick={() => onConnect(a.app)}>{st === "pending" ? <span className="thinkdot" /> : "Connect"}</button>}
+          <div className="ur" key={a.app}>
+            <span className="th"><Emoji e={a.emoji} size={26} /></span>
+            <span><b className="t">{st === "active" ? `${a.name} connected` : `Connect ${a.name}`}</b><small>{st === "active" ? "All set. Ask me again." : st === "pending" ? "Finish in the new tab, I'll notice." : b.why || "One tap, then I can help."}</small></span>
+            {st === "active" ? <span className="st ok">{I.check}</span> : <button className="minib" onClick={() => onConnect(a.app)}>{st === "pending" ? <span className="thinkdot" /> : "Connect"}</button>}
           </div>
         );
       })}
@@ -169,16 +169,13 @@ function ConnectCard({ b, s, onConnect }: { b: Block; s: any; onConnect: (app: s
 function TaskCard({ b, s }: { b: Block; s: any }) {
   const t = { ...b, ...(s || {}) };
   const done = t.status === "done";
+  const log: any[] = t.log || [];
   return (
-    <div className={"task" + (done ? " done" : "")}>
-      <div className="row2"><span className="mono">Always on · {t.schedule}</span><span className="livedot" style={done ? { animation: "none", background: "var(--good)" } : undefined} /></div>
-      <div className="tt">{t.title}</div>
-      <div className="mono" style={{ opacity: 0.85 }}>{done ? "Done" : t.log?.length ? `${t.log.length} check${t.log.length > 1 ? "s" : ""} so far` : "First check running"}</div>
-      {t.log?.length > 0 && (
-        <div className="log">
-          {t.log.slice(-4).map((l: any, i: number) => <div key={i}><span className="w">{l.when}</span><span>{l.text}</span></div>)}
-        </div>
-      )}
+    <div className="card k watch" style={{ margin: "12px 0" }}>
+      <div className="row2"><span className="mono">Watching · {t.schedule}</span><span className="pill"><i className="dot" />{done ? "done" : "live"}</span></div>
+      <div className="wt">{t.title}</div>
+      <div className="dots">{Array.from({ length: 12 }, (_, i) => { const k = log.length - 12 + i; return <i key={i} className={k < 0 ? "" : k === log.length - 1 ? "now" : "on"} />; })}</div>
+      {log.length > 0 && <div className="log">{log.slice(-3).reverse().map((l: any, i: number) => <div key={i}><span className="w">{l.when}</span><span>{l.text}</span></div>)}</div>}
     </div>
   );
 }
@@ -206,10 +203,13 @@ export default function App() {
   const [pending, setPending] = useState<Block[]>([]);
   const [toast, setToast] = useState<{ text: string; at: number } | null>(null);
   const [talking, setTalking] = useState(false);
+  const [steps, setSteps] = useState<string[]>([]);
   const [lastTiming, setLastTiming] = useState<Timing | null>(() => store.get<Timing | null>("jack.timing", null));
   const [lvl, setLvl] = useState([0, 0, 0, 0, 0]);
   const scroller = useRef<HTMLDivElement>(null);
   const sheetDrag = useDragControls();
+  // the phone's English voice follows the chosen Hima voice's gender
+  useEffect(() => { if (profile) setNativeGender(!["Meera", "Sneha", "Nandini"].includes(profile.voice)); }, [profile?.voice]);
   const abort = useRef<AbortController | null>(null);
   const lastQ = useRef("");
 
@@ -390,7 +390,8 @@ export default function App() {
       if (el && openId) el.scrollIntoView({ block: "start", behavior: "smooth" }); else scroller.current?.scrollTo({ top: 0 });
     }));
     setStatus("Thinking");
-    resetMarks(); markVoice("sent", q);
+    resetMarks(); markVoice("sent", q); setSteps([]); setTurn(id);
+    const sentAt = performance.now();
     let saidFirst = false, blockFirst = false;
     const speaker = profile.speak ? speakStream(profile.voice) : null;
     const add = (b: Block) => updPage(cid, id, (p) => ({ ...p, blocks: [...p.blocks, b] }));
@@ -398,8 +399,9 @@ export default function App() {
       await ask({ user: profile.id, chat: cid, question: q, profile: { name: profile.name, city: profile.city } }, (e) => {
         if (e.ev === "ack") { markVoice("ack-text", e.text); speaker?.line(e.text); }
         else if (e.ev === "reset") updPage(cid, id, (p) => ({ ...p, blocks: p.blocks.filter((b) => b.type === "action" || b.type === "task") }));
-        else if (e.ev === "status") setStatus(e.text);
+        else if (e.ev === "status") { setStatus(e.text); setSteps((st) => (st[st.length - 1] === e.text ? st : [...st, e.text].slice(-4))); }
         else if (e.ev === "trace") setStatus(TOOL_STATUS[e.tool] || "Working");
+        else if (e.ev === "say_lang") speaker?.setLang(e.lang);
         else if (e.ev === "say") { if (!saidFirst) { saidFirst = true; markVoice("say-text", e.text); } speaker?.push(e.text); setStatus("Writing"); }
         else if (e.ev === "say_end") speaker?.end();
         else if (e.ev === "block") { if (!blockFirst && e.block.type !== "action") { blockFirst = true; markVoice("page"); } add(e.block); }
@@ -417,8 +419,12 @@ export default function App() {
       setTimeout(() => {
         const t = timingOf(q);
         setLastTiming(t); store.set("jack.timing", t);
-        post("/metrics", { user: profile.id, chat: cid, timing: t, device: { cores: navigator.hardwareConcurrency || 0, ua: navigator.userAgent.slice(0, 160), voice: profile.voice } }).catch(() => {});
-      }, 15000);
+        const mine = speechLog.filter((e) => e.turn === id);
+        for (const e of mine) speechLog.splice(speechLog.indexOf(e), 1);
+        const rel = (v?: number) => (v == null ? null : Math.round(v - sentAt));
+        const speech = mine.map((e) => ({ text: e.text, kind: e.kind, path: e.path, queued: rel(e.queued), synthStart: rel(e.synthStart), firstAudio: rel(e.firstAudio), synthEnd: rel(e.synthEnd), playAt: rel(e.playAt), dur: e.dur, pieces: e.pieces, cut: !!e.cut, stopped: !!e.stopped, error: e.error || null }));
+        post("/metrics", { user: profile.id, chat: cid, question: q, speech, timing: t, device: { cores: navigator.hardwareConcurrency || 0, ua: navigator.userAgent.slice(0, 120), voice: profile.voice, firstMs: engineStats.first.splice(0), rtf: engineStats.rtf.splice(0) } }).catch(() => {});
+      }, 30000);
       setTimeout(() => saveChat(cid), 0);
       refreshHome(profile.id);
     }
@@ -515,7 +521,7 @@ export default function App() {
             : <button className="glassbtn icon" aria-label="History" onClick={() => { setView("history"); scroller.current?.scrollTo({ top: 0 }); }}>{I.history}</button>}
           {voice.phase === "downloading"
             ? <span className="pillnote"><Ring p={pct} />Voice {Math.round(pct * 100)}%</span>
-            : <span className="wordmark">jack<i /></span>}
+            : <span className="mono">{chat ? "Jack" : view === "history" ? "History" : new Date().toLocaleDateString("en-IN", { weekday: "short", day: "numeric", month: "short" }).replace(",", " ·")}</span>}
           <button className="avatar" aria-label="Settings" onClick={() => setSheet({ kind: "settings" })}>{profile.name.slice(0, 1).toUpperCase()}</button>
         </header>
 
@@ -525,14 +531,13 @@ export default function App() {
               <History chats={chats} held={held} onOpen={openChat} onDelete={deleteChat} onForget={forget} onAsk={(q) => { setView("home"); run(q); }} onRefresh={() => { loadHeld(); syncChats(); }} />
             ) : !chat ? (
               <>
-                <Home profile={profile} tasks={activeTasks} apps={apps} pending={cardState.apps || {}} onAsk={run} onApps={() => setSheet({ kind: "apps" })} onConnect={(a) => connect(a, undefined, false)} />
+                <Home profile={profile} tasks={activeTasks} apps={apps} chats={chats} pending={cardState.apps || {}} onAsk={run} onOpen={openChat} onAll={() => { setView("history"); scroller.current?.scrollTo({ top: 0 }); }} onConnect={(a) => connect(a, undefined, false)} />
                 {pending.filter((b) => !["done", "dismissed"].includes(cardState[b.id]?.status)).length > 0 && (
                   <div style={{ marginTop: 26 }}>
                     <span className="mono">Waiting for your OK</span>
                     {pending.filter((b) => !["done", "dismissed"].includes(cardState[b.id]?.status)).map((b) => <div key={b.id}>{renderLive(b)}</div>)}
                   </div>
                 )}
-                <Recent chats={chats} onOpen={openChat} onAll={() => { setView("history"); scroller.current?.scrollTo({ top: 0 }); }} />
               </>
             ) : (
               <div key={chat.id} className="thread">
@@ -541,8 +546,8 @@ export default function App() {
                   const latest = k === chat.pages.length - 1;
                   return (
                     <section key={pg.id} id={"pg-" + pg.id} className={"turn" + (latest ? "" : " past")}>
-                      <div className="ask-line"><span className="mono">You · {new Date(pg.at).toDateString() === new Date().toDateString() ? clock(pg.at) : new Date(pg.at).toLocaleDateString("en-IN", { day: "numeric", month: "short" }) + ", " + clock(pg.at)}</span></div>
-                      <p className="ask-q">{pg.q}</p>
+                      <div className="ask"><span>{pg.q}</span></div>
+                      {latest && !pg.done && status && <p className="status shimmer-t">{status}…</p>}
                       {pg.blocks.filter((b) => latest || b.type !== "next").map((b, i) => (
                         <BlockView key={(b as any)._id || b.id || i} b={b} h={{ ask: run, open: (item) => setSheet({ kind: "detail", item }), renderLive }} />
                       ))}
@@ -555,23 +560,21 @@ export default function App() {
           </div>
         </div>
 
-        <div className="dock">
-          <AnimatePresence>
-            {heard && status && <motion.div className="heard" initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }}>“{heard}”</motion.div>}
-          </AnimatePresence>
-          <div className="inner">
-            <button className="glassbtn icon" aria-label="New" onClick={() => { stopSpeaking(); setOpenId(null); setView("home"); scroller.current?.scrollTo({ top: 0 }); }}>{I.home}</button>
-            <button className={"mic" + (listening ? " listening" : status ? " busy" : "")} onClick={micTap} aria-label={listening ? "Stop" : "Speak"}>
-              {listening ? (<><div className="bars">{lvl.map((v, i) => <i key={i} style={{ height: 4 + v * 20 }} />)}</div><span className="st">Listening</span></>)
-                : status ? (<><span className="thinkdot" /><span className="st">{status}</span></>)
-                : I.mic}
-            </button>
-            <button className="glassbtn icon" aria-label="Type" onClick={() => setTyping(true)}>{I.kb}</button>
-          </div>
+        <div className="navpill">
+          <button aria-label="Home" className={!chat && view === "home" ? "on" : ""} onClick={() => { stopSpeaking(); setOpenId(null); setView("home"); scroller.current?.scrollTo({ top: 0 }); }}>{I.home}</button>
+          <button aria-label="History" className={!chat && view === "history" ? "on" : ""} onClick={() => { setOpenId(null); setView("history"); scroller.current?.scrollTo({ top: 0 }); }}>{I.history}</button>
+          <button className={"mic" + (listening ? " listening" : status ? " busy" : "")} onClick={micTap} aria-label={listening ? "Stop" : "Speak"}>{status && !listening ? <span className="thinkdot" /> : I.mic}</button>
+          <button aria-label="Type" onClick={() => setTyping(true)}>{I.kb}</button>
+          <button aria-label="Settings" onClick={() => setSheet({ kind: "settings" })}>{I.dots}</button>
         </div>
       </div>
 
       <AnimatePresence>
+        {listening && (
+          <motion.div key="heard" className="heardbub" initial={{ opacity: 0, y: 10, scale: 0.98 }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={{ opacity: 0, y: 6 }} transition={{ duration: 0.25, ease: [0.2, 0.8, 0.2, 1] }}>
+            {heard || "Listening…"}
+          </motion.div>
+        )}
         {toast && (
           <motion.div className="toast" key={toast.at} initial={{ opacity: 0, y: -30 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -30 }} onClick={() => setToast(null)}>
             <span className="livedot o" style={{ flex: "none" }} />
@@ -599,55 +602,65 @@ export default function App() {
 }
 
 /* ============================== home ============================== */
-function Home({ profile, tasks, apps, pending, onAsk, onApps, onConnect }: { profile: Profile; tasks: any[]; apps: string[]; pending: Record<string, string>; onAsk: (q: string) => void; onApps: () => void; onConnect: (app: string) => void }) {
+// Real data only: the watch card shows the live task and one dot per real check; tiles show real connection state.
+function Home({ profile, tasks, apps, chats, pending, onAsk, onOpen, onAll, onConnect }: { profile: Profile; tasks: any[]; apps: string[]; chats: Chat[]; pending: Record<string, string>; onAsk: (q: string) => void; onOpen: (c: Chat) => void; onAll: () => void; onConnect: (app: string) => void }) {
   const mail = apps.includes("gmail"), cal = apps.includes("googlecalendar");
-  const badge = (on: boolean, wait: boolean) => on ? <span className="conn on">{I.check}Connected</span> : wait ? <span className="conn wait"><span className="thinkdot" />Finish in the other tab</span> : null;
-  const latest = tasks.flatMap((t) => (t.log || []).map((l: any) => ({ ...l, title: t.title }))).slice(-1)[0];
-  const date = new Date().toLocaleDateString("en-IN", { weekday: "short", day: "numeric", month: "short" });
+  const t = tasks[0];
+  const log: any[] = t?.log || [];
+  const last = log[log.length - 1];
+  // the watch's headline number is the first amount in its latest real check ("₹94,490 …"); none -> no big number
+  const amount = last ? (String(last.text).match(/₹\s?[\d,]+(?:\.\d+)?/) || [])[0] : null;
+  const photo = lastPhoto(chats);
+  const hasChats = chats.some((c) => c.pages.length);
   return (
-    <motion.div className="home" initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.7, ease: [0.2, 0.8, 0.2, 1] }}>
-      <span className="mono">{date} · {profile.city}</span>
-      <p className="greet">{greeting()}, <b>{profile.name}</b>.</p>
-      <p className="greet2">What should I <em>take off</em> your plate?</p>
-      <div className="bento">
-        <button className="tile-b signal" onClick={() => onAsk(tasks.length ? "How are my tasks doing?" : "Keep an eye on the iPhone 17 price on Amazon India for me")}>
-          <div className="row2"><span className="mono">Always on</span><span className="livedot" /></div>
-          <div>
-            {tasks.length ? <><div className="big">{tasks.length}</div><div className="t">{tasks.length === 1 ? "thing I'm watching" : "things I'm watching"}</div></> : <div className="t" style={{ fontSize: 19, fontWeight: 400, letterSpacing: "-0.03em" }}>I keep working after you close the app.</div>}
-            <div className="s">{latest ? `${latest.when} · ${latest.text}` : "Try: watch a price, chase a refund, a daily brief."}</div>
-          </div>
+    <motion.div className="home" initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.6, ease: [0.2, 0.8, 0.2, 1] }}>
+      <p className="hello">{greeting()}, {profile.name}.<br /><span>{t ? (tasks.length === 1 ? "One thing on watch." : `${tasks.length} things on watch.`) : "What's on your plate?"}</span></p>
+      {t ? (
+        <button className="card k watch" onClick={() => onAsk("How are my tasks doing?")}>
+          <div className="row2"><span className="mono">Watching · {t.title}</span><span className="pill"><i className="dot" />live</span></div>
+          {amount ? <div className="num">{amount.replace(/^₹\s?/, "")}<sup>₹</sup></div> : <div className="wt">{t.title}</div>}
+          <div className="cap">{last ? `${last.when} · ${last.text}` : `First check running · ${t.schedule}`}</div>
+          <div className="dots">{Array.from({ length: 12 }, (_, i) => { const k = log.length - 12 + i; return <i key={i} className={k < 0 ? "" : k === log.length - 1 ? "now" : "on"} />; })}</div>
         </button>
-        <button className="tile-b night" onClick={() => (mail ? onAsk("Anything important in my inbox today?") : onConnect("gmail"))}>
-          <div className="row2"><span className="mono">Inbox</span><Emoji e="✉️" size={26} /></div>
-          {badge(mail, pending.gmail === "pending")}
-          <div>
-            <div className="t">{mail ? "Catch me up on email" : "Connect Gmail"}</div>
-            <div className="s">{mail ? "Only what matters, drafts ready to send." : "So I can read, sort and draft for you."}</div>
-          </div>
+      ) : (
+        <button className="card k watch" onClick={() => onAsk("Keep an eye on the iPhone 17 price on Amazon India for me")}>
+          <div className="row2"><span className="mono">Always on</span><span className="pill"><i className="dot" />ready</span></div>
+          <div className="wt">I keep working after you close the app.</div>
+          <div className="cap">Watch a price, chase a refund, a daily brief.</div>
         </button>
-        <button className="tile-b white" onClick={() => (cal ? onAsk("What's my day look like?") : onConnect("googlecalendar"))}>
-          <div className="row2"><span className="mono">Today</span><Emoji e="📅" size={26} /></div>
-          {badge(cal, pending.googlecalendar === "pending")}
-          <div>
-            <div className="t">{cal ? "Plan my day" : "Connect Calendar"}</div>
-            <div className="s">{cal ? "Meetings, gaps, and what to prep." : "Then I can book and remind."}</div>
-          </div>
-        </button>
-        <button className="tile-b glass" onClick={onApps}>
-          <div className="row2"><span className="mono">Apps</span><span className="mono">{apps.length}/500+</span></div>
-          <div>
-            <div style={{ display: "flex", gap: 4, marginBottom: 8 }}>{["💬", "📝", "📊", "🎧"].map((e) => <Emoji key={e} e={e} size={24} />)}</div>
-            <div className="t">Connect anything</div>
-            <div className="s">Slack, Notion, Sheets, Spotify…</div>
-          </div>
-        </button>
+      )}
+      <div className="g2">
+        {photo ? (
+          <button className="card ph tile" onClick={() => onOpen(photo.chat)}>
+            <img src={photo.src} alt="" referrerPolicy="no-referrer" />
+            <span className="in"><b>{photo.title}</b><small>{photo.sub}</small></span>
+          </button>
+        ) : (
+          <button className="card tilec plain" onClick={() => onAsk("Biryani for 4 tonight")}>
+            <span className="mono">Try</span>
+            <div><div className="tt">Dinner for 4 tonight?</div><div className="cap">I'll find places that are open</div></div>
+          </button>
+        )}
+        <div className="stack">
+          <button className={"card o tilec sm" + (pending.gmail === "pending" ? " wait" : "")} onClick={() => (mail ? onAsk("Anything important in my inbox today?") : onConnect("gmail"))}>
+            <span className="mono">Inbox</span><div className="tt">{mail ? "Catch me up" : pending.gmail === "pending" ? "Finishing…" : "Connect Gmail"}</div>
+          </button>
+          <button className="card l tilec sm" onClick={() => (cal ? onAsk("What's my day look like?") : onConnect("googlecalendar"))}>
+            <span className="mono">Today</span><div className="tt">{cal ? "Plan my day" : pending.googlecalendar === "pending" ? "Finishing…" : "Connect Calendar"}</div>
+          </button>
+        </div>
       </div>
-      <div className="ideas-h"><span className="mono">Try</span></div>
-      <div className="ideas">
-        {IDEAS.map((x) => (
-          <button key={x.t} className="idea" onClick={() => onAsk(x.t)}><Emoji e={x.e} size={30} />{x.t}</button>
-        ))}
-      </div>
+      {hasChats ? (
+        <>
+          <div className="sh"><b>Recent</b><button className="mono" onClick={onAll}>See all</button></div>
+          <RecentRows chats={chats} onOpen={onOpen} />
+        </>
+      ) : (
+        <>
+          <div className="sh"><b>Try</b></div>
+          <div className="chips">{IDEAS.slice(0, 5).map((x) => <button key={x.t} className="chip" onClick={() => onAsk(x.t)}>{x.t}</button>)}</div>
+        </>
+      )}
     </motion.div>
   );
 }
@@ -780,10 +793,7 @@ function Settings({ timing, profile, voice, apps, onChange, onApps, onReset }: {
         <div className="chips">
           {VOICES.map((v) => <button key={v} className={profile.voice === v ? "on" : ""} onClick={() => { onChange({ ...profile, voice: v }); unlockAudio(); say("हाय, ये मेरी आवाज़ है। कैसी लगी?", v).catch(() => {}); }}>{v}</button>)}
         </div>
-        <span className="small">{voice.phase === "ready" ? "Runs on this phone. What you hear never leaves your device." : voice.phase === "downloading" ? `Getting the voice ready, ${pct}%` : voice.phase === "error" ? "Voice isn't available in this browser." : ""}</span>
-      </div>
-      <VoiceSpeed timing={timing} voice={profile.voice} ready={voice.phase === "ready"} />
-      <div className="field" style={{ display: "none" }}>
+        {voice.phase !== "ready" && <span className="small">{voice.phase === "downloading" ? `Getting the voice ready, ${pct}%` : voice.phase === "error" ? "Voice isn't available in this browser." : ""}</span>}
       </div>
       <div className="field">
         <span className="mono">Speak answers</span>

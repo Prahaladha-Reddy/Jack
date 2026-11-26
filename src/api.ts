@@ -44,6 +44,7 @@ export type Ev =
   | { ev: "trace"; tool: string }
   | { ev: "say"; text: string }
   | { ev: "say_end" }
+  | { ev: "say_lang"; lang: string }
   | { ev: "block"; block: any }
   | { ev: "patch"; block: string; index: number; image: string }
   | { ev: "done"; ms?: number }

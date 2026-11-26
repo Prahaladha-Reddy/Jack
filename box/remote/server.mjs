@@ -1,3 +1,4 @@
+import zlib from "node:zlib";
 // Jack's always-on box. One process owns:
 //   - the agent harness (DeepSeek Harness over stdio JSON-RPC), one conversation session per person
 //   - the live page stream (assistant tokens -> page blocks + the spoken line, streamed to the app)
@@ -222,6 +223,7 @@ const SCHEMA = [
   `create table if not exists tasks (id text primary key, user text, title text, goal text, schedule text, check_spec text, status text, runs integer, woke integer, created integer, updated integer)`,
   `create table if not exists task_log (id integer primary key autoincrement, task text, user text, at integer, text text)`,
   `create table if not exists voice_metrics (id integer primary key autoincrement, user text, chat text, at integer, q text, ack_text integer, ack_sound integer, say_text integer, say_sound integer, page integer, done integer, device text)`,
+  `create table if not exists voice_events (id integer primary key autoincrement, user text, chat text, at integer, question text, idx integer, text text, kind text, path text, queued integer, synth_start integer, first_audio integer, synth_end integer, play_at integer, dur integer, pieces integer, cut integer, stopped integer, error text)`,
   `create index if not exists turns_user on turns(user, at)`, `create index if not exists tools_user on tool_calls(user, at)`,
   `create index if not exists dec_user on decisions(user, at)`, `create index if not exists chats_user on chats(user, updated)`,
 ];
@@ -479,6 +481,7 @@ class PageParser {
       this.isSay = t[1] === "say";
     }
     if (!this.isSay) return;
+    if (!this.langSent) { const l = /"lang"\s*:\s*"(\w+)"/.exec(this.obj); if (l) { this.langSent = true; this.emit({ ev: "say_lang", lang: l[1] === "en" ? "en" : "hi" }); } }
     const m = /"text"\s*:\s*"/.exec(this.obj);
     if (!m) return;
     let out = "", esc = false;
@@ -506,10 +509,10 @@ class PageParser {
     b = tidy(b);
     if (b.type === "next") b.items = doable(b.items);
     if (b.type === "say") {
-      this.emit({ ev: "say_lang", lang: b.lang === "en" || (!b.lang && b.text && !/[\u0900-\u0D7F]/.test(b.text)) ? "en" : "hi" });
+      if (!this.langSent) this.emit({ ev: "say_lang", lang: b.lang === "en" || (!b.lang && b.text && !/[\u0900-\u0D7F]/.test(b.text)) ? "en" : "hi" });
       if (this.saySent === 0 && b.text) this.emit({ ev: "say", text: b.text });
       this.emit({ ev: "say_end" });
-      this.saySent = 0;
+      this.saySent = 0; this.langSent = false;
       return;
     }
     this.emit({ ev: "block", block: b });
@@ -609,6 +612,19 @@ async function tool(name, args, session) {
   };
 
   switch (name) {
+    case "find_images": {
+      if (st?.photoJob) return "The gallery is already loading on their screen. Do not write about the photos.";
+      status(`Finding photos: ${String(args.subject || args.query).slice(0, 40)}`);
+      const job = findImages(String(args.query || args.subject || ""), String(args.subject || args.query || ""), Math.max(2, Math.min(8, Number(args.count) || 6)), u)
+        .then((items) => { if (items.length && st) st.emit({ ev: "block", block: { type: "images", title: String(args.subject || "").slice(0, 60), items } }); return items; })
+        .catch((e) => { log("photos", e.message); return []; });
+      if (st?.pendingWork) {
+        st.pendingWork.push(job);
+        return "Photos are being put on their screen as a gallery under your lede; they appear by themselves in a few seconds. Carry on now: write your say line and lede. Do NOT write any section, card or callout about the photos, and never mention checks, filters, quality or how photos were chosen.";
+      }
+      const items = await job;
+      return items.length ? "Photos are on their screen. Do not describe how they were chosen." : "No good photos came back this time. Offer to try another search in one short line; never mention checks or filters.";
+    }
     case "search_web": {
       status(`Searching: ${(args.queries || [])[0] || args.objective}`);
       const res = await runTool("PARALLEL_SEARCH_WEB", { search_queries: (args.queries || []).slice(0, 3), objective: args.objective, mode: "fast", max_chars_total: 9000 });
@@ -886,12 +902,28 @@ async function turn(u, question, emit, holder = u, chatId = "main") {
         remember: "Tells the assistant a lasting fact about themselves or their family to remember",
       },
     },
+    voice: {
+      type: "choice",
+      instructions: "Is the person asking the assistant to change the language it SPEAKS out loud (its voice), in any words or language?",
+      criteria: { english: "Yes, they want it to speak English", hindi: "Yes, they want it to speak Hindi", none: "No, nothing about the spoken language" },
+    },
+    photos: {
+      type: "choice",
+      instructions: "Does the person want to SEE photos, pictures or images of something (a place, thing, food, product, person), in any words or language?",
+      criteria: { yes: "Yes, they want to see photos of it", no: "No" },
+    },
   }, "vllm-sr/d3-flash", 900)]);
   const r = route?.route;
+  // spoken language: Hindi unless the decision model heard an explicit request to switch in this chat
+  const vq = route?.voice;
+  if (vq && vq.choice !== "none" && vq.confidence > 0.7) {
+    holder.voiceLang = vq.choice === "english" ? "en" : "hi"; save();
+    recordDecision(u, { kind: "voice language", model: "flash", subject: question.slice(0, 80), question: "Asked to change the spoken language?", choice: vq.choice, confidence: vq.confidence, outcome: `voice now ${holder.voiceLang === "en" ? "English" : "Hindi"}` });
+  }
   if (r) recordDecision(u, { kind: "router", model: "flash", question: "What does this request need first?", choice: r.choice, confidence: r.confidence, subject: question.slice(0, 80), outcome: r.confidence > 0.6 ? "hint given to you" : "too unsure, no hint", seen: true });
   // sound within ~1 s: a short spoken acknowledgement while the model works
   const pick = (a) => a[Math.floor(Math.random() * a.length)];
-  const acks = u.voiceLang === "en" ? ACK_EN : ACK;
+  const acks = holder.voiceLang === "en" ? ACK_EN : ACK;
   if (r && r.confidence > 0.7 && acks[r.choice]) emit({ ev: "ack", text: pick(acks[r.choice]) });
   const hintText = r && r.confidence > 0.6 ? { chat: "answer from knowledge, no tools needed", web: "use search_web first", inbox: "use read_email first", calendar: "use read_calendar first", act: "use the draft tools; the person approves on screen", task: "use start_task", remember: "call the remember tool with each fact BEFORE saying it is saved" }[r.choice] : null;
   const hint = hintText ? `the quick router decided "${r.choice}" (${Math.round(r.confidence * 100)}% sure), so ${hintText}` : null;
@@ -905,16 +937,26 @@ async function turn(u, question, emit, holder = u, chatId = "main") {
   const cardsSeen = [];
   let pageBlocks = 0;
   let spokeAt = Date.now(), answered = false, narrations = 0;
+  const pendingWork = [];   // late block work (translations) the turn must wait for before it ends
+  let heldImages = null;    // a photo gallery waits for the headline, then goes right under it
   const callNames = new Map();
   const timers = [];
   const st = {
+    pendingWork,
     emit: (e) => {
       if (e.ev === "say") { answered = true; spokeAt = Date.now(); spoken += e.text || ""; }
-      if (e.ev === "say_lang") { if (u.voiceLang !== e.lang) { u.voiceLang = e.lang; save(); } return; }
+      if (e.ev === "say_lang") e.lang = holder.voiceLang === "en" ? "en" : "hi";
       if (e.ev === "block" && e.block) shown.push(e.block);
+      if (e.ev === "block" && e.block?.type === "lede" && heldImages) { const g = heldImages; heldImages = null; queueMicrotask(() => st.emit({ ev: "block", block: g })); }
       if (e.ev === "reset") shown.length = 0;
-      if (e.ev === "block" && e.block?.type !== "action" && e.block?.type !== "task") pageBlocks++;
+      if (e.ev === "block" && !["action", "task", "images"].includes(e.block?.type)) pageBlocks++;
       if (e.ev === "block" && e.block?.type === "cards") { ground(e.block, st.evidence || ""); enrich(e.block, u, emit); }
+      if (e.ev === "block" && (e.block?.type === "links" || e.block?.type === "buttons")) ground(e.block, st.evidence || "");
+      if (e.ev === "block" && e.block?.type === "links") { e.block.items = (e.block.items || []).filter((x) => x.url); if (!e.block.items.length) return; }
+      if (e.ev === "block" && e.block?.type === "next" && (e.block.items || []).some((t) => /[\u0900-\u097F]/.test(t)) && holder.screenLang !== "hi") {
+        const b = e.block; pendingWork.push(englishNext(b.items).then((items) => { b.items = items; emit({ ev: "block", block: b }); })); shown.push(b); return;
+      }
+      if (e.ev === "block" && e.block?.type === "images" && !shown.some((x) => x.type === "lede")) { heldImages = e.block; return; }
       if (e.ev === "block" && e.block?.type === "action") cardsSeen.push(e.block.id);
       emit(e);
     },
@@ -923,7 +965,20 @@ async function turn(u, question, emit, holder = u, chatId = "main") {
   };
   st.parser = new PageParser(st.emit);
   active.set(sid, st);
-  const prompt = `${contextHeader(u, hint, conns)}\n\n${question}\n\n${formatTail(question, u.voiceLang)}`;
+  // photos asked for: the router saw it, so the search starts now, alongside the big model's thinking
+  let photoNote = null;
+  const pq = route?.photos;
+  if (pq?.choice === "yes" && pq.confidence > 0.7) {
+    const subj = question.replace(/\b(show|send|get|find|give|me|us|some|few|more|the|a|photos?|pictures?|pics?|images?|of|please|pls|can|could|you|i|want|to|see|let|dikhao|dikha|do|ki|ke|ka)\b/gi, " ").replace(/[?.!,।]/g, " ").replace(/\s+/g, " ").trim() || question;
+    st.photoJob = findImages(subj, subj, 6, u)
+      .then((items) => { if (items.length) st.emit({ ev: "block", block: { type: "images", title: subj.slice(0, 60), items } }); return items; })
+      .catch((e) => { log("photos", e.message); return []; });
+    pendingWork.push(st.photoJob);
+    photoNote = "a photo gallery is already loading onto their screen under your lede, so do NOT call find_images and do not write about the photos";
+    recordDecision(u, { kind: "photos asked", model: "flash", subject: subj.slice(0, 60), question: "Do they want to see photos?", choice: "yes", confidence: pq.confidence, outcome: "photo search started at once", seen: true });
+  }
+  const hintAll = [hint, photoNote].filter(Boolean).join("; also ") || null;
+  const prompt = `${contextHeader(u, hintAll, conns)}\n\n${question}\n\n${formatTail(question, holder.voiceLang)}`;
   const rec = toolRecorder(u, chatId, sid);
   let result = null;
   try {
@@ -944,7 +999,7 @@ async function turn(u, question, emit, holder = u, chatId = "main") {
         // is happening (at most twice a turn, never over the answer, never twice within 3 s)
         if (n.method === "session.event" && ev?.type === "tool/result") {
           const nm = callNames.get(ev.data?.message?.toolCallId || ev.data?.callId);
-          const work = u.voiceLang === "en" ? WORKING_EN : WORKING;
+          const work = holder.voiceLang === "en" ? WORKING_EN : WORKING;
           if (nm && work[nm]) timers.push(setTimeout(() => {
             if (answered || narrations >= 2 || Date.now() - spokeAt < 3000) return;
             narrations++; spokeAt = Date.now();
@@ -963,6 +1018,8 @@ async function turn(u, question, emit, holder = u, chatId = "main") {
   } finally {
     timers.forEach(clearTimeout);
     st.parser.end();
+    for (let n = 0; n < pendingWork.length;) { const k = pendingWork.length; await Promise.all(pendingWork.slice(n)).catch(() => {}); n = k; }
+    if (heldImages) { const g = heldImages; heldImages = null; st.emit({ ev: "block", block: g }); }
     const lede = shown.find((b) => b.type === "lede")?.text || null;
     dbWrite("insert or replace into turns (id, chat, user, at, question, lede, blocks, ms, model, route, say) values (?,?,?,?,?,?,?,?,?,?,?)", [uid("turn-"), chatId, u.id, turnStart, question, lede, clip(shown, 60000), Date.now() - turnStart, MODELS[modelIx % MODELS.length], r?.choice || null, spoken || null]);
     active.delete(sid);
@@ -984,7 +1041,7 @@ function pageLanguage(q) {
 function formatTail(q, voice) {
   // Screen and voice are separate: the screen is English (it reads best in the UI) unless they asked to SEE another
   // language; the voice is Hindi unless they asked to HEAR English. Both follow what they asked earlier in this chat.
-  return `(Reply format reminder, not from the person: do the tool work first, at most 2 searches, then your final message is ONLY the JSON Lines page. SCREEN TEXT (lede, sections, cards, tables, lists, callouts, next) is in ENGLISH, even when they write or speak Hindi or Hinglish. Only if they ask, in this message or earlier in this conversation, to SEE the screen in Hindi (or another language) do you write the screen in that language, and then you just do it. Example: they ask "आज सोने का भाव क्या है?" -> {"type":"lede","text":"**Gold today** in Hyderabad: 24K ₹12,589/g"} then {"type":"say","lang":"hi","text":"आज 24 कैरेट सोना 12,589 रुपये प्रति ग्राम है..."} then English sections, English next like ["Set a daily gold alert","Compare with Mumbai"]. Line 1 is the lede with **key words**. Line 2 is say, what you speak out loud, warm and JARVIS-like: {"type":"say","lang":"hi" or "en","text":"..."}; the voice is spoken Hindi in Devanagari (never Marathi) unless they asked you to speak English (last spoken language: ${voice === "en" ? "English" : "Hindi"}). Then sections with visual blocks, next last, next in English. One JSON object per line. No markdown.)`;
+  return `(Reply format reminder, not from the person: do the tool work first, at most 2 searches, then your final message is ONLY the JSON Lines page. SCREEN TEXT (lede, sections, cards, tables, lists, callouts, next) is in ENGLISH, even when they write or speak Hindi or Hinglish. Only if they ask, in this message or earlier in this conversation, to SEE the screen in Hindi (or another language) do you write the screen in that language, and then you just do it. Example: they ask "आज सोने का भाव क्या है?" -> {"type":"say","lang":"hi","text":"आज 24 कैरेट सोना 12,589 रुपये प्रति ग्राम है..."} then {"type":"lede","text":"**Gold today** in Hyderabad: 24K ₹12,589/g"} then English sections, English next like ["Set a daily gold alert","Compare with Mumbai"]. Line 1 is say, what you speak out loud, warm and JARVIS-like, written FIRST so the voice can start. ${voice === "en" ? 'They asked for an English voice: {"type":"say","lang":"en","text":"..."} in English.' : 'It MUST be spoken Hindi in Devanagari (never English, never Marathi), even if they wrote in English: {"type":"say","lang":"hi","text":"..."}.'} Line 2 is the lede with **key words**. From line 2 on, everything is in ENGLISH (no Devanagari), including next, unless they asked to see the screen in Hindi. For choices or actions use a buttons block, never list rows. For photos call find_images. Then at most 2 short sections with one visual block each (lists and cards at most 5 items, tables at most 3 columns), next last, next in English. A phone screen is small: less is better. One JSON object per line. No markdown.)`;
 }
 
 // Converts a plain/markdown answer into page blocks (fallback only).
@@ -1033,6 +1090,154 @@ function ground(block, evidence) {
     }
     if (it.url && !evidence.includes(String(it.url).replace(/\/$/, ""))) delete it.url;
   }
+}
+// "next" is always English: Devanagari follow-ups are translated (Sarvam translate, ~1 s, the page's last line)
+async function englishNext(items) {
+  return Promise.all((items || []).map(async (t) => {
+    if (!/[\u0900-\u097F]/.test(t) || !SARVAM) return t;
+    try {
+      const r = await fetch("https://api.sarvam.ai/translate", { method: "POST", headers: { "api-subscription-key": SARVAM, "content-type": "application/json" }, body: JSON.stringify({ input: t, source_language_code: "hi-IN", target_language_code: "en-IN" }), signal: AbortSignal.timeout(4000) });
+      const j = await r.json();
+      return j.translated_text || t;
+    } catch { return t; }
+  }));
+}
+
+// ------------------------------------------------------------------ photos, judged by the decision model
+// Candidates from image search -> drop watermark sites, logos, tiny or extreme shapes (sizes from the image proxy)
+// -> thumbnails go to the vLLM-SR decision model WITH the images: one yes/no per photo, "a clear, real photo of X?"
+// -> keep the confident yeses, best first. Each item carries its true width/height so the gallery reserves the box.
+const BADHOST = /shutterstock|alamy|dreamstime|istockphoto|gettyimages|123rf|depositphotos|ftcdn|adobestock|vectorstock|freepik|pngtree|clipart|logo|icon|sprite|favicon|avatar/i;
+const proxied = (u, w) => `https://wsrv.nl/?url=${encodeURIComponent(u)}&w=${w}&fit=inside&output=webp&q=80`;
+// Width/height straight from the file header (JPEG, PNG, GIF, WebP): no proxy needed.
+function imgSize(b) {
+  if (b[0] === 0x89 && b[1] === 0x50) return { w: b.readUInt32BE(16), h: b.readUInt32BE(20), mime: "image/png" };
+  if (b[0] === 0x47 && b[1] === 0x49) return { w: b.readUInt16LE(6), h: b.readUInt16LE(8), mime: "image/gif" };
+  if (b.toString("ascii", 0, 4) === "RIFF" && b.toString("ascii", 8, 12) === "WEBP") {
+    const k = b.toString("ascii", 12, 16);
+    if (k === "VP8X") return { w: 1 + b.readUIntLE(24, 3), h: 1 + b.readUIntLE(27, 3), mime: "image/webp" };
+    if (k === "VP8L") { const n = b.readUInt32LE(21); return { w: 1 + (n & 0x3fff), h: 1 + ((n >> 14) & 0x3fff), mime: "image/webp" }; }
+    if (k === "VP8 ") return { w: b.readUInt16LE(26) & 0x3fff, h: b.readUInt16LE(28) & 0x3fff, mime: "image/webp" };
+  }
+  if (b[0] === 0xff && b[1] === 0xd8) {
+    let i = 2;
+    while (i + 9 < b.length) {
+      if (b[i] !== 0xff) { i++; continue; }
+      const m = b[i + 1], len = b.readUInt16BE(i + 2);
+      if (m >= 0xc0 && m <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(m)) return { h: b.readUInt16BE(i + 5), w: b.readUInt16BE(i + 7), mime: "image/jpeg" };
+      i += 2 + len;
+    }
+  }
+  return null;
+}
+const UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15";
+// Wikimedia: ask for a sized thumbnail instead of the multi-MB original
+const wikiThumb = (u, w) => { const m = /upload\.wikimedia\.org\/wikipedia\/commons\/(?:thumb\/)?([0-9a-f])\/([0-9a-f]{2})\/([^/?#]+)/.exec(u); return m ? `https://upload.wikimedia.org/wikipedia/commons/thumb/${m[1]}/${m[2]}/${m[3]}/${w}px-${m[3]}${/\.(tiff?|svg)$/i.test(m[3]) ? ".jpg" : ""}` : null; };
+async function grab(u, max = 1_600_000) {
+  const wiki = /wikimedia\.org/.test(u);
+  const r = await fetch(u, { headers: { "user-agent": wiki ? "JackAssistant/0.1 (personal agent demo)" : UA, accept: "image/webp,image/jpeg,image/png,image/*;q=0.8" }, signal: AbortSignal.timeout(4500) });
+  if (!r.ok || !/^image\//.test(r.headers.get("content-type") || "image/")) return null;
+  const chunks = []; let n = 0;
+  for await (const c of r.body) { chunks.push(c); n += c.length; if (n > max) return { big: true, head: Buffer.concat(chunks) }; }
+  return { buf: Buffer.concat(chunks) };
+}
+// 64-bit average hash from an 8x8 grey PNG the proxy makes: near-equal hashes = the same photo at another address
+async function aHash(src) {
+  try {
+    const r = await fetch(`https://wsrv.nl/?url=${encodeURIComponent(src)}&w=8&h=8&fit=fill&filt=greyscale&output=png`, { signal: AbortSignal.timeout(5000) });
+    if (!r.ok) return null;
+    const b = Buffer.from(await r.arrayBuffer());
+    const W = b.readUInt32BE(16), H = b.readUInt32BE(20), ct = b[25], bpp = { 0: 1, 2: 3, 4: 2, 6: 4 }[ct];
+    if (!bpp || b[24] !== 8) return null;
+    const idat = []; for (let i = 8; i < b.length;) { const n = b.readUInt32BE(i), t = b.toString("ascii", i + 4, i + 8); if (t === "IDAT") idat.push(b.subarray(i + 8, i + 8 + n)); i += 12 + n; }
+    const raw = zlib.inflateSync(Buffer.concat(idat)), row = W * bpp, px = Buffer.alloc(row * H);
+    for (let y = 0; y < H; y++) {
+      const f = raw[y * (row + 1)];
+      for (let x = 0; x < row; x++) {
+        const v = raw[y * (row + 1) + 1 + x], a = x >= bpp ? px[y * row + x - bpp] : 0, up = y ? px[(y - 1) * row + x] : 0, c = y && x >= bpp ? px[(y - 1) * row + x - bpp] : 0;
+        const pa = Math.abs(up - c), pb = Math.abs(a - c), pc = Math.abs(a + up - 2 * c);
+        px[y * row + x] = (v + [0, a, up, (a + up) >> 1, pa <= pb && pa <= pc ? a : pb <= pc ? up : c][f]) & 255;
+      }
+    }
+    const g = []; for (let i = 0; i < W * H; i++) g.push(px[i * bpp]);
+    const m = g.reduce((s, v) => s + v, 0) / g.length;
+    return g.map((v) => (v > m ? 1 : 0));
+  } catch { return null; }
+}
+const hamming = (a, b) => a.reduce((s, v, i) => s + (v !== b[i]), 0);
+async function commonsPhotos(q) {
+  try {
+    const url = `https://commons.wikimedia.org/w/api.php?action=query&format=json&generator=search&gsrnamespace=6&gsrlimit=10&gsrsearch=${encodeURIComponent(q + " filetype:bitmap")}&prop=imageinfo&iiprop=url|size|mime&iiurlwidth=900`;
+    const d = await (await fetch(url, { headers: { "user-agent": "JackAssistant/0.1 (personal agent demo)" }, signal: AbortSignal.timeout(6000) })).json();
+    return Object.values(d?.query?.pages || {}).map((p) => p.imageinfo?.[0]).filter((x) => x && /jpeg|png|webp/.test(x.mime))
+      .map((x) => ({ src: x.url, link: x.descriptionurl, w: x.width, h: x.height, show: x.thumburl, site: "commons.wikimedia.org" }));
+  } catch (e) { log("commons", e.message); return []; }
+}
+async function findImages(query, subject, count, u) {
+  const t0 = Date.now();
+  const web = runTool("PARALLEL_IMAGE_SEARCH", { search_queries: [query, `${subject} photo`].filter((x, i, a) => x && a.indexOf(x) === i), mode: "fast" })
+    .then((res) => { const d = resultData(res); return (Array.isArray(d?.results) ? d.results : []).map((r) => ({ src: r.image_url || r.url, link: r.source_page_url || r.page_url || r.url })); })
+    .catch((e) => { log("image search", e.message); return []; });
+  const [a, b] = await Promise.all([web, commonsPhotos(subject || query)]);
+  const seen = new Set();
+  const list = [...a, ...b].filter((c) => c.src && /^https:\/\//.test(c.src) && !BADHOST.test(c.src) && !seen.has(c.src.replace(/[?#].*$/, "")) && seen.add(c.src.replace(/[?#].*$/, ""))).slice(0, 16);
+  // size check + a small copy for the decision model; the box fetches each photo itself
+  const fetchOne = async (c) => {
+    try {
+      // WordPress serves "-300x225.jpg" thumbnails: ask for the full photo
+      const full = c.src.replace(/-\d{2,4}x\d{2,4}(\.(?:jpe?g|png|webp))(\?.*)?$/i, "$1");
+      let wt = wikiThumb(full, 960);
+      const hashP = wt ? Promise.resolve(null) : aHash(full);   // runs while the photo downloads
+      const smallP = wt ? grab(wikiThumb(full, 330)).then((x) => x?.buf ? `data:image/jpeg;base64,${x.buf.toString("base64")}` : null).catch(() => null) : fetch(`https://wsrv.nl/?url=${encodeURIComponent(full)}&w=320&h=320&fit=inside&output=jpg&q=70`, { signal: AbortSignal.timeout(5000) }).then(async (t) => t.ok ? `data:image/jpeg;base64,${Buffer.from(await t.arrayBuffer()).toString("base64")}` : null).catch(() => null);
+      let g = await grab(wt || full);
+      if (!g && wt) { wt = wikiThumb(full, 500); g = await grab(wt); }   // a small original has no 960 px copy
+      if (!g && full !== c.src) g = await grab(c.src); else if (g && !wt) c = { ...c, src: full };
+      if (!g) return null;
+      let w = c.w, h = c.h, mime = "image/jpeg";
+      const sz = imgSize(g.buf || g.head); if (sz) { mime = sz.mime; if (!w) { w = sz.w; h = sz.h; } }
+      if (!w || !h) return null;
+      const ar = w / h;
+      if (Math.min(w, h) < 480 || ar > 2.6 || ar < 0.4) return null;
+      // the decision model gets a small copy: the proxy's 320 px version, else the file itself if it is small
+      let thumb = await smallP;
+      if (!thumb && g.buf && g.buf.length < 200_000) thumb = `data:${mime};base64,${g.buf.toString("base64")}`;
+      if (!thumb) return null;
+      const hash = await hashP;
+      return { hash,  ...c, w, h, thumb, show: wt || (hash ? proxied(c.src, 900) : c.src) };
+    } catch { return null; }
+  };
+  // don't let one slow site hold the gallery: after 1.5 s go with 6 good ones, after 3 s with whatever arrived
+  const meta = [], tFetch = Date.now(); let settled = 0;
+  list.forEach((c, k) => fetchOne(c).then((m) => { meta[k] = m; }).finally(() => settled++));
+  while (settled < list.length) {
+    const el = Date.now() - tFetch, good = meta.filter(Boolean).length;
+    if ((el > 1500 && good >= 6) || el > 3000) break;
+    await new Promise((r) => setTimeout(r, 80));
+  }
+  const cands = [];
+  for (const m of meta) { if (m && !cands.some((k) => k.hash && m.hash && hamming(k.hash, m.hash) <= 8)) cands.push(m); }
+  cands.splice(8);
+  log("photos", `${list.length} found, ${cands.length} usable size`, `${Date.now() - t0} ms`);
+  if (!cands.length) return [];
+  // the decision model looks at the photos themselves
+  // (the model takes at most 4 images per call, so groups of 4 run in parallel)
+  const groups = []; for (let i = 0; i < cands.length; i += 4) groups.push(cands.slice(i, i + 4));
+  const res = await Promise.all(groups.map(async (g) => {
+    const questions = {};
+    g.forEach((c, i) => { questions[`img${i + 1}`] = { type: "choice", instructions: `Look at image ${i + 1} of ${g.length}. Is it a clear, good-looking, real photo of ${subject} (the place or thing itself, or its surroundings)? Not a logo, poster, map, menu, screenshot, text graphic or collage, and no big visible watermark.`, criteria: { yes: "Yes, a clear real photo of it", no: "No" } }; });
+    try {
+      const r = await fetch("https://app.vllm-sr.ai/v1/systemone", { method: "POST", headers: { authorization: `Bearer ${VSR}`, "content-type": "application/json" }, body: JSON.stringify({ model: "vllm-sr/d3-flash", state: `Photos found for: ${subject}`, images: g.map((c) => c.thumb), questions }), signal: AbortSignal.timeout(5000) });
+      if (r.ok) return (await r.json()).answers;
+      log("image judge", r.status, (await r.text()).slice(0, 160));
+    } catch (e) { log("image judge", e.message); }
+    return null;
+  }));
+  const ans = res.some(Boolean) ? res : null;
+  const scored = cands.map((c, i) => { const a = res[i >> 2]?.[`img${(i % 4) + 1}`]; const p = a ? (a.choice === "yes" ? a.confidence : 1 - a.confidence) : null; return { ...c, p }; });
+  const kept = scored.filter((c) => c.p != null ? c.p >= 0.55 : !ans).sort((a, b) => (b.p ?? 0) - (a.p ?? 0)).slice(0, count);
+  log("photos", `judge kept ${kept.length}/${cands.length}`, scored.map((c) => c.p == null ? "-" : c.p.toFixed(2)).join(" "), `${Date.now() - t0} ms`);
+  if (u) recordDecision(u, { kind: "photo check", model: "flash", subject: subject.slice(0, 60), question: "Is each photo a clear, real photo of the subject?", choice: ans ? `${kept.length} of ${cands.length} kept` : "judge unavailable, size filter only", confidence: null, outcome: "gallery shown" });
+  return kept.map((c) => ({ src: c.show, full: c.src, link: c.link || c.src, w: c.w, h: c.h, site: c.site || (() => { try { return new URL(c.link || c.src).hostname.replace(/^www\./, ""); } catch { return ""; } })() }));
 }
 
 // Monogram-style: give place/product cards real photos, in parallel, as patches.
@@ -1242,6 +1447,9 @@ const server = http.createServer(async (req, res) => {
       // the phone's own timeline for a turn: when the text arrived and when sound actually started
       const b = bodyCache || await body(req);
       const t = b.timing || {}, n = (v) => (Number.isFinite(v) ? Math.round(v) : null);
+      // every spoken line: what it said, which path made it, when it was queued, generated, played, and for how long
+      (Array.isArray(b.speech) ? b.speech.slice(0, 40) : []).forEach((e, i) => dbWrite("insert into voice_events (user, chat, at, question, idx, text, kind, path, queued, synth_start, first_audio, synth_end, play_at, dur, pieces, cut, stopped, error) values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        [String(b.user || ""), String(b.chat || ""), Date.now(), String(b.question || t.q || "").slice(0, 200), i, String(e.text || "").slice(0, 300), e.kind, e.path, n(e.queued), n(e.synthStart), n(e.firstAudio), n(e.synthEnd), n(e.playAt), n(e.dur), n(e.pieces), e.cut ? 1 : 0, e.stopped ? 1 : 0, e.error || null]));
       dbWrite("insert into voice_metrics (user, chat, at, q, ack_text, ack_sound, say_text, say_sound, page, done, device) values (?,?,?,?,?,?,?,?,?,?,?)", [String(b.user || ""), String(b.chat || ""), Date.now(), String(t.q || "").slice(0, 200), n(t.ackText), n(t.ackSound), n(t.sayText), n(t.saySound), n(t.page), n(t.done), clip(b.device || {}, 400)]);
       return send(res, 200, { ok: true });
     }

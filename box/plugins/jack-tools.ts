@@ -38,6 +38,15 @@ const TOOLS: { name: string; description: string; parameters: P }[] = [
     },
   },
   {
+    name: 'find_images',
+    description: 'Find real photos of something (a place, dish, product, landmark) and show them on screen as a gallery. A decision model checks every photo is a clear, real photo of the subject before it is shown. Use whenever they ask to see photos or pictures, or a page clearly needs them. The gallery appears by itself; do not list the photos in your page.',
+    parameters: {
+      query: { type: 'string', required: true, description: 'Image search query, e.g. "Gandikota fort canyon"' },
+      subject: { type: 'string', required: true, description: 'What every photo must show, e.g. "Gandikota Fort in Kadapa"' },
+      count: { type: 'integer', description: 'How many photos to show, 2 to 8 (default 6)' },
+    },
+  },
+  {
     name: 'read_email',
     description: "Search the person's Gmail. Returns sender, subject, date and a snippet for each match. If Gmail is not connected you get a note; then call connect_app.",
     parameters: {
